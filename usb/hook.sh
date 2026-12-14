@@ -903,6 +903,27 @@ fi
 # Fake crossystem (no ChromeOS firmware on this laptop)
 [ -f $G/crossystem ] && mount --bind $G/crossystem /new/vendor/bin/crossystem && log "hook: crossystem faked"
 
+# YAHIKO host diagnostics (gbos_yahiko_host_diag in hwdetect.sh, log logs/boot-N/yahiko-host.txt; YHK-002): only when hwdetect
+# found the YAHIKO profile (GBOS_DEVICE_PROFILE=yahiko), so no other machine's gbos.rc gains a service. YAHIKO_DIAG=0 = off.
+# Read-only snapshots 2 and 30 min after boot_completed: Android's own memory, swap/zram, kill reasons, GPU, audio and thermal.
+gbos_yahiko_diag_rc() {
+  GBOS_YAHIKO_DIAG_START=; GBOS_YAHIKO_DIAG_SERVICE=
+  [ "${GBOS_DEVICE_PROFILE:-generic}" = yahiko ] || return 0
+  [ -f "$G/hwdetect.sh" ] || return 0
+  if [ "${YAHIKO_DIAG:-1}" = 0 ]; then
+    log "hook: YAHIKO host diagnostics off (YAHIKO_DIAG=0)"
+    return 0
+  fi
+  GBOS_YAHIKO_DIAG_START="    start gbos_yahiko_diag"
+  GBOS_YAHIKO_DIAG_SERVICE="service gbos_yahiko_diag /system/bin/sh -c \". /postinstall/gbos/hwdetect.sh; gbos_yahiko_host_diag /postinstall/gbos/logs/boot-$N/yahiko-host.txt\"
+    user root
+    group root log
+    seclabel u:r:shell:s0
+    oneshot
+    disabled"
+  log "hook: YAHIKO host diagnostics queued (yahiko-host.txt)"
+}
+
 # Tablet mode (usb/tablet_mode.sh, log logs/boot-N/tablet-mode.txt): on-screen keyboard while the keyboard is folded away or
 # detached (TABLET_KEYBOARD=ime|unbind|0), on the Latitude 7320 Detachable and on any convertible, detachable or tablet: DMI
 # chassis type 30/31/32, or an input device with SW_TABLET_MODE (thinkpad_acpi "ThinkPad Extra Buttons" on the ThinkPad X380
@@ -1324,6 +1345,7 @@ fi
     log "hook: phone hub settings service queued (phonehub-fix.txt)"
   fi
   gbos_tablet_mode_config
+  gbos_yahiko_diag_rc
   gbos_sysupdate_rc
   gbos_thermal_hal_select
   gbos_ath11k_wifi_tuning
@@ -1470,6 +1492,7 @@ service gbos_sensor_trial /system/bin/sh /postinstall/gbos/sensor_trial_diag.sh 
     disabled
 
 $GBOS_TABLET_MODE_SERVICE
+$GBOS_YAHIKO_DIAG_SERVICE
 
 $GBOS_SYSUPDATE_RC
 
@@ -1526,6 +1549,7 @@ $GBOS_SLEEPDIAG_START
 $GBOS_KEYLOG_START
 $GBOS_POWERBTN_START
 $GBOS_TABLET_MODE_START
+$GBOS_YAHIKO_DIAG_START
 $GBOS_SYSUPDATE_START
 $GBOS_APPS_START
 $GBOS_PHONEHUB_START

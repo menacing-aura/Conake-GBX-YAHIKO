@@ -871,6 +871,238 @@ gbos_hda_pins() {
   done
 }
 
+# --- YAHIKO profile (Conake GBX YAHIKO Edition, YHK-002; tested by tools/test_yahiko_profile.sh) ---
+# The one place that says whether this machine is the HP Chromebook 14a-nf0009nr (ChromeOS HWID model YAHIKO, firmware board
+# YAVIKS, Intel N100). Identification and diagnostics only: nothing here changes a driver, zram, graphics, thermal, audio,
+# security or firmware setting, and a machine that is not YAHIKO sees no change at all (no log line, no file).
+#
+# What a match needs, and why:
+#  - The ChromeOS HWID starts with the model name YAHIKO (then "-", " " or nothing). The HWID is per model, so it is the only
+#    identifier here that tells YAHIKO apart from the other models built on the YAVIKS board and from the other NISSA boards.
+#    It comes from the chromeos_acpi driver (ACPI GGL0001/GOOG0016, loaded by coldplug): /sys/bus/platform/devices/GGL0001:*/HWID
+#    on a mainline kernel, /sys/devices/platform/chromeos_acpi/HWID on a ChromeOS one. DMI is not used for this: on coreboot
+#    the SMBIOS product name is the board's (YAVIKS's) name, possibly a marketing name, and the SKU is a number, so neither names
+#    the model.
+#  - The firmware board must not contradict it. The board is read from the firmware ID (FWID, then FRID, then DMI bios_version;
+#    ChromeOS writes it as Google_<Board>.<version>): YAVIKS, or no board readable, is fine; any other board is no match.
+#  - CPU N100, GPU 8086:46d1 and ~4 GB RAM are the verified unit's parts. They do not decide the match (YAHIKO may also ship
+#    with other CPUs); they decide GBOS_YAHIKO_SKU: n100-4gb when all three agree, "unverified" otherwise.
+# Results: GBOS_DEVICE_PROFILE=yahiko|generic, GBOS_YAHIKO_SKU, GBOS_YAHIKO_REASON. YAHIKO_PROFILE=0 in gbos.cfg = never match.
+# Report: logs/boot-N/device-profile.txt, written on YAHIKO and on any machine with ChromeOS firmware that did not match (so a
+# YAHIKO that was missed shows why). gbos_yahiko_host_diag writes logs/boot-N/yahiko-host.txt from Android (service
+# gbos_yahiko_diag in hook.sh, YAHIKO only, YAHIKO_DIAG=0 = off): native host memory, kill reasons, GPU, audio and thermal
+# state, read without the Linux Terminal's Debian VM (whose RAM, zram and disk figures are the guest's, not Android's).
+GBOS_YAHIKO_MODEL=YAHIKO
+GBOS_YAHIKO_BOARD=YAVIKS
+GBOS_YAHIKO_CPU=N100
+GBOS_YAHIKO_GPU=8086:46d1
+# MemTotal of a 4 GB machine (firmware and graphics reservations taken off): 3.3 to 4 GiB in kB.
+GBOS_YAHIKO_MEM_MIN_KB=3400000
+GBOS_YAHIKO_MEM_MAX_KB=4194304
+
+gbos_yahiko_upper() { printf '%s' "$1" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'; }
+
+# First line of the first readable, non-empty file among the arguments (NUL and CR removed).
+gbos_yahiko_first() {
+  for _yf in "$@"; do
+    [ -r "$_yf" ] || continue
+    _yv=$(head -n 1 "$_yf" 2>/dev/null | tr -d '\000\r')
+    [ -n "$_yv" ] && { printf '%s\n' "$_yv"; return 0; }
+  done
+  return 1
+}
+
+# chromeos_acpi attribute $1 (HWID, FWID, FRID) from wherever the running kernel's driver puts it.
+gbos_yahiko_cros_attr() {
+  _ys=${GBOS_SYSFS_ROOT:-/sys}
+  gbos_yahiko_first "$_ys"/bus/platform/devices/GGL0001:*/"$1" "$_ys"/bus/platform/devices/GOOG0016:*/"$1" \
+    "$_ys"/devices/platform/chromeos_acpi/"$1"
+}
+
+# Board name in a ChromeOS firmware ID: "Google_Yaviks.15217.271.0" -> YAVIKS. Nothing for any other form.
+gbos_yahiko_fw_board() {
+  case "$1" in Google_?*.*) ;; *) return 1 ;; esac
+  _yb=${1#Google_}; _yb=${_yb%%.*}
+  [ -n "$_yb" ] && gbos_yahiko_upper "$_yb"
+}
+
+# Does this machine have ChromeOS firmware at all (ACPI GGL0001/GOOG0016, or DMI vendor Google)? Only those get a report.
+gbos_yahiko_cros_firmware() {
+  _ys=${GBOS_SYSFS_ROOT:-/sys}
+  for _yd in "$_ys"/bus/acpi/devices/GGL0001:* "$_ys"/bus/acpi/devices/GOOG0016:* "$_ys"/devices/platform/chromeos_acpi; do
+    [ -e "$_yd" ] && return 0
+  done
+  [ "$(gbos_yahiko_first "$_ys/class/dmi/id/sys_vendor")" = Google ]
+}
+
+# The PCI vendor:device ids of the display controllers (class 0x03xxxx), lower case, space separated.
+gbos_yahiko_gpus() {
+  _ys=${GBOS_SYSFS_ROOT:-/sys}; _yg=
+  for _yd in "$_ys"/bus/pci/devices/*; do
+    case "$(cat "$_yd/class" 2>/dev/null)" in 0x03*) ;; *) continue ;; esac
+    _yg="$_yg $(cat "$_yd/vendor" "$_yd/device" 2>/dev/null | sed 's/^0x//' | tr '\n' ':' | sed 's/:$//' | tr 'ABCDEF' 'abcdef')"
+  done
+  echo ${_yg# }
+}
+
+gbos_yahiko_cpu() { sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' "${GBOS_CPUINFO:-/proc/cpuinfo}" 2>/dev/null | head -n 1; }
+gbos_yahiko_cores() { grep -c '^processor' "${GBOS_CPUINFO:-/proc/cpuinfo}" 2>/dev/null; }
+gbos_yahiko_mem_kb() { awk '/^MemTotal:/ { print $2; exit }' "${GBOS_MEMINFO:-/proc/meminfo}" 2>/dev/null; }
+
+# Sets GBOS_YAHIKO_MATCH (1/0), GBOS_YAHIKO_REASON, GBOS_YAHIKO_HWID, GBOS_YAHIKO_FWID, GBOS_YAHIKO_FW_BOARD (+ _SRC) and
+# GBOS_YAHIKO_SKU. Returns 0 on YAHIKO. Reads sysfs, cpuinfo and meminfo only.
+gbos_yahiko_detect() {
+  _ys=${GBOS_SYSFS_ROOT:-/sys}
+  GBOS_YAHIKO_MATCH=0; GBOS_YAHIKO_SKU=; GBOS_YAHIKO_FW_BOARD=; GBOS_YAHIKO_FW_BOARD_SRC=
+  GBOS_YAHIKO_HWID=$(gbos_yahiko_cros_attr HWID)
+  GBOS_YAHIKO_FWID=$(gbos_yahiko_cros_attr FWID)
+  _yfrid=$(gbos_yahiko_cros_attr FRID)
+  _ybios=$(gbos_yahiko_first "$_ys/class/dmi/id/bios_version")
+  for _ysrc in FWID FRID bios_version; do
+    case $_ysrc in FWID) _yid=$GBOS_YAHIKO_FWID ;; FRID) _yid=$_yfrid ;; *) _yid=$_ybios ;; esac
+    _yb=$(gbos_yahiko_fw_board "$_yid") || continue
+    GBOS_YAHIKO_FW_BOARD=$_yb; GBOS_YAHIKO_FW_BOARD_SRC=$_ysrc; break
+  done
+  if [ "${YAHIKO_PROFILE:-1}" = 0 ]; then
+    GBOS_YAHIKO_REASON="disabled (YAHIKO_PROFILE=0 in gbos.cfg)"; return 1
+  fi
+  if [ -z "$GBOS_YAHIKO_HWID" ]; then
+    GBOS_YAHIKO_REASON="no ChromeOS HWID readable (chromeos_acpi driver not loaded, or not ChromeOS firmware)"; return 1
+  fi
+  case "$(gbos_yahiko_upper "$GBOS_YAHIKO_HWID")" in
+    "$GBOS_YAHIKO_MODEL"|"$GBOS_YAHIKO_MODEL"-*|"$GBOS_YAHIKO_MODEL "*) ;;
+    *) GBOS_YAHIKO_REASON="HWID model is ${GBOS_YAHIKO_HWID%%[- ]*}, not $GBOS_YAHIKO_MODEL"; return 1 ;;
+  esac
+  if [ -n "$GBOS_YAHIKO_FW_BOARD" ] && [ "$GBOS_YAHIKO_FW_BOARD" != "$GBOS_YAHIKO_BOARD" ]; then
+    GBOS_YAHIKO_REASON="HWID says $GBOS_YAHIKO_MODEL but the firmware board is $GBOS_YAHIKO_FW_BOARD ($GBOS_YAHIKO_FW_BOARD_SRC), not $GBOS_YAHIKO_BOARD"
+    return 1
+  fi
+  GBOS_YAHIKO_MATCH=1
+  _ycpu=no; case "$(gbos_yahiko_cpu)" in *"$GBOS_YAHIKO_CPU"*) _ycpu=yes ;; esac
+  _ygpu=no; case " $(gbos_yahiko_gpus) " in *" $GBOS_YAHIKO_GPU "*) _ygpu=yes ;; esac
+  _ymem=$(gbos_yahiko_mem_kb); _ymemok=no
+  [ -n "$_ymem" ] && [ "$_ymem" -ge $GBOS_YAHIKO_MEM_MIN_KB ] && [ "$_ymem" -le $GBOS_YAHIKO_MEM_MAX_KB ] && _ymemok=yes
+  if [ $_ycpu = yes ] && [ $_ygpu = yes ] && [ $_ymemok = yes ]; then GBOS_YAHIKO_SKU=n100-4gb
+  else GBOS_YAHIKO_SKU="unverified (cpu $GBOS_YAHIKO_CPU: $_ycpu, gpu $GBOS_YAHIKO_GPU: $_ygpu, 4 GB: $_ymemok)"; fi
+  GBOS_YAHIKO_REASON="HWID model $GBOS_YAHIKO_MODEL, firmware board ${GBOS_YAHIKO_FW_BOARD:-unknown}${GBOS_YAHIKO_FW_BOARD_SRC:+ ($GBOS_YAHIKO_FW_BOARD_SRC)}"
+  return 0
+}
+
+# The identification report (stdout). No serial numbers.
+gbos_yahiko_report() {
+  _ys=${GBOS_SYSFS_ROOT:-/sys}
+  echo "== device profile: ${GBOS_DEVICE_PROFILE:-generic}"
+  echo "reason: $GBOS_YAHIKO_REASON"
+  [ "$GBOS_YAHIKO_MATCH" = 1 ] && echo "sku: $GBOS_YAHIKO_SKU"
+  echo "== expected ($GBOS_YAHIKO_MODEL): HWID model $GBOS_YAHIKO_MODEL, board $GBOS_YAHIKO_BOARD, cpu $GBOS_YAHIKO_CPU, gpu $GBOS_YAHIKO_GPU, 4 GB RAM, 64 GB eMMC, 1920x1080"
+  echo "== chromeos firmware"
+  echo "HWID=$GBOS_YAHIKO_HWID"
+  echo "FWID=$GBOS_YAHIKO_FWID"
+  echo "FRID=$(gbos_yahiko_cros_attr FRID)"
+  echo "firmware_board=${GBOS_YAHIKO_FW_BOARD:-unknown}${GBOS_YAHIKO_FW_BOARD_SRC:+ (from $GBOS_YAHIKO_FW_BOARD_SRC)}"
+  echo "acpi: $(ls "$_ys/bus/acpi/devices" 2>/dev/null | grep -E '^(GGL0001|GOOG0016)' | tr '\n' ' ')"
+  echo "== dmi"
+  for _yk in sys_vendor product_name product_version product_family product_sku board_vendor board_name bios_vendor bios_version; do
+    echo "$_yk=$(gbos_yahiko_first "$_ys/class/dmi/id/$_yk")"
+  done
+  echo "== cpu"; echo "model=$(gbos_yahiko_cpu) threads=$(gbos_yahiko_cores)"
+  echo "== gpu (pci vendor:device)"; echo "$(gbos_yahiko_gpus)"
+  echo "== memory"; echo "MemTotal_kB=$(gbos_yahiko_mem_kb)"
+  echo "== storage (internal eMMC/NVMe: name type size_bytes)"
+  for _yd in "$_ys"/block/mmcblk[0-9] "$_ys"/block/mmcblk[0-9][0-9] "$_ys"/block/nvme*n[0-9]; do
+    [ -e "$_yd/size" ] || continue
+    # bytes with awk: mksh (Android's sh) has 32-bit shell arithmetic
+    echo "${_yd##*/} $(cat "$_yd/device/type" 2>/dev/null || echo -) $(awk '{ printf "%.0f\n", $1 * 512 }' "$_yd/size" 2>/dev/null)"
+  done
+  echo "== display (connector status first mode)"
+  for _yc in "$_ys"/class/drm/card[0-9]*-*; do
+    [ -e "$_yc/status" ] && echo "${_yc##*/} $(cat "$_yc/status" 2>/dev/null) $(head -n 1 "$_yc/modes" 2>/dev/null)"
+  done
+  return 0
+}
+
+# Called by gbos_hwdetect after coldplug (chromeos_acpi is loaded by then). Sets GBOS_DEVICE_PROFILE. On a machine without
+# ChromeOS firmware: no log line and no file, so every other machine boots exactly as before.
+gbos_device_profile() {
+  if gbos_yahiko_detect; then GBOS_DEVICE_PROFILE=yahiko; else GBOS_DEVICE_PROFILE=generic; fi
+  if [ "$GBOS_DEVICE_PROFILE" = generic ] && ! gbos_yahiko_cros_firmware; then return 0; fi
+  # stage0 and hook.sh both run hwdetect in the same shell: say it and write the file once per result.
+  _ykey="$GBOS_DEVICE_PROFILE|$GBOS_YAHIKO_REASON|$GBOS_YAHIKO_SKU"
+  [ "${GBOS_YAHIKO_REPORTED:-}" = "$_ykey" ] && return 0
+  GBOS_YAHIKO_REPORTED=$_ykey
+  if [ "$GBOS_DEVICE_PROFILE" = yahiko ]; then
+    log "hwdetect: device profile yahiko: $GBOS_YAHIKO_REASON, sku $GBOS_YAHIKO_SKU"
+  else
+    log "hwdetect: device profile generic (ChromeOS firmware, not $GBOS_YAHIKO_MODEL: $GBOS_YAHIKO_REASON)"
+  fi
+  [ -n "$L" ] && gbos_yahiko_report > "$L/device-profile.txt" 2>&1
+  return 0
+}
+
+# Native Android host diagnostics for YAHIKO (run from Android by the gbos_yahiko_diag service, as root): $1 = output file.
+# Snapshots after each delay in GBOS_YAHIKO_DIAG_DELAYS (seconds, default 2 min, then 28 min more = 30 min after boot).
+# Read-only: it reads /proc, /sys, properties, dumpsys, logcat and dmesg, and sets nothing.
+gbos_yahiko_host_snapshot() {
+  _ys=${GBOS_SYSFS_ROOT:-/sys}; _yp=${GBOS_PROC_ROOT:-/proc}
+  echo "== date"; date; cat "$_yp/uptime" 2>/dev/null
+  echo "== build"; getprop ro.build.fingerprint; getprop ro.build.id
+  gbos_yahiko_detect; GBOS_DEVICE_PROFILE=generic; [ "$GBOS_YAHIKO_MATCH" = 1 ] && GBOS_DEVICE_PROFILE=yahiko
+  echo "profile=$GBOS_DEVICE_PROFILE sku=$GBOS_YAHIKO_SKU ($GBOS_YAHIKO_REASON)"
+  echo "== memory (host, not the Debian VM)"; cat "$_yp/meminfo" 2>/dev/null
+  echo "== swaps"; cat "$_yp/swaps" 2>/dev/null
+  echo "== zram"
+  for _yz in "$_ys"/block/zram*; do
+    [ -e "$_yz" ] || continue
+    for _yk in disksize comp_algorithm mm_stat; do echo "${_yz##*/} $_yk: $(cat "$_yz/$_yk" 2>/dev/null)"; done
+  done
+  echo "== vm"
+  for _yk in swappiness min_free_kbytes watermark_scale_factor extra_free_kbytes; do
+    [ -r "$_yp/sys/vm/$_yk" ] && echo "$_yk=$(cat "$_yp/sys/vm/$_yk")"
+  done
+  echo "== pressure (PSI)"
+  for _yk in memory cpu io; do echo "-- $_yk"; cat "$_yp/pressure/$_yk" 2>/dev/null; done
+  echo "== memory properties"; getprop | grep -iE 'lmk|low_ram|zram|swap|heapgrowthlimit|heapsize' | head -n 60
+  echo "== process kills (logcat events: am_kill, am_low_memory, am_proc_died; last 80)"
+  logcat -d -b events 2>/dev/null | grep -E 'am_kill|am_low_memory|am_proc_died' | tail -n 80
+  echo "== lmkd (logcat; last 60)"; logcat -d 2>/dev/null | grep -iE 'lowmemorykiller|lmkd' | tail -n 60
+  echo "== kernel memory kills (dmesg; last 40)"; dmesg 2>/dev/null | grep -iE 'out of memory|oom|killed process|lowmem' | tail -n 40
+  echo "== chrome exit reasons (ApplicationExitInfo)"
+  for _yk in $(pm list packages 2>/dev/null | sed -n 's/^package://p' | grep -iE 'chrome|webview' | head -n 4); do
+    echo "-- $_yk"; dumpsys activity exit-info "$_yk" 2>/dev/null | grep -E 'ApplicationExitInfo|reason=|description=|timestamp=|pss=|rss=' | head -n 60
+  done
+  echo "== chrome processes (pid rss_kB name)"; ps -A -o PID,RSS,NAME 2>/dev/null | grep -iE 'chrom|webview|sandboxed_process|privileged_process' | head -n 60
+  echo "== cpu"; echo "$(gbos_yahiko_cpu) threads=$(gbos_yahiko_cores)"
+  for _yk in "$_ys"/devices/system/cpu/cpu[0-9]*/cpufreq; do
+    [ -e "$_yk" ] && echo "${_yk%/cpufreq}: gov=$(cat "$_yk/scaling_governor" 2>/dev/null) cur=$(cat "$_yk/scaling_cur_freq" 2>/dev/null) max=$(cat "$_yk/scaling_max_freq" 2>/dev/null)"
+  done
+  echo "== thermal (type temp_mC)"
+  for _yk in "$_ys"/class/thermal/thermal_zone*; do
+    [ -e "$_yk/type" ] && echo "${_yk##*/} $(cat "$_yk/type" 2>/dev/null) $(cat "$_yk/temp" 2>/dev/null)"
+  done
+  echo "== gpu"
+  for _yk in "$_ys"/class/drm/card[0-9]; do
+    [ -e "$_yk" ] && echo "${_yk##*/}: $(readlink "$_yk/device/driver" 2>/dev/null | sed 's#.*/##') $(cat "$_yk/device/vendor" "$_yk/device/device" 2>/dev/null | tr '\n' ' ')"
+  done
+  getprop | grep -iE 'ro.hardware.(egl|vulkan|gralloc|hwcomposer)|debug.hwui.renderer|ro.opengles.version|debug.sf.(hw|disable)' | head -n 20
+  echo "== surfaceflinger (composition, overlays, color)"
+  dumpsys SurfaceFlinger 2>/dev/null | grep -iE 'hwc|composition|overlay|colormatrix|color matrix|night' | head -n 40
+  echo "== night light"; settings get secure night_display_activated 2>/dev/null; settings get secure night_display_auto_mode 2>/dev/null
+  echo "== audio (cards, jack inputs, routed devices)"
+  cat "$_yp/asound/cards" 2>/dev/null
+  grep '^N: Name' "$_yp/bus/input/devices" 2>/dev/null | grep -iE 'jack|headphone|headset|mic'
+  dumpsys media.audio_policy 2>/dev/null | grep -iE 'available (output|input) devices|headphone|headset|wired|speaker' | head -n 30
+  echo "== storage"; df -k /data 2>/dev/null
+  return 0
+}
+gbos_yahiko_host_diag() {
+  _yo=$1
+  for _ydl in ${GBOS_YAHIKO_DIAG_DELAYS:-120 1680}; do
+    sleep "$_ydl"
+    { echo "===== snapshot (after +$_ydl s)"; gbos_yahiko_host_snapshot; } >> "$_yo" 2>&1
+  done
+}
+# --- end YAHIKO profile ---
+
 # Whole thing; $1 = seconds to wait for devices (default 15).
 gbos_hwdetect() {
   [ -f $G/gbos.cfg ] && [ "$HWDETECT" = 0 ] && { log "hwdetect: disabled (HWDETECT=0)"; return 0; }
@@ -879,6 +1111,8 @@ gbos_hwdetect() {
     gbos_load_soundwire_codecs "before coldplug"
     if gbos_coldplug; then gbos_preload_usb_net; gbos_wait_devices ${1:-15}; gbos_modcache_save; fi
   fi
+  # Which hardware edition this is (YAHIKO profile above); silent and without effect on any machine without ChromeOS firmware.
+  gbos_device_profile
   # The brightness keys/backlight need acpi_video when the panel has no native backlight.
   [ -d /sys/class/backlight ] && [ -z "$(ls /sys/class/backlight 2>/dev/null)" ] && modprobe -q video 2>/dev/null
   gbos_hda_pins
